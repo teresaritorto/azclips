@@ -154,5 +154,6 @@ def write_reports(output, report):
             for probe in preflight.get("probes", []):
                 lines.append("| " + " | ".join(markdown(value) for value in (
                     name, probe["runtime"], probe["scenario_id"], probe["passed"], probe["exit_code"],
-                    probe["validation"]["reason"], probe["cleanup_status"])) + " |")
+                    probe.get("validation", {}).get("reason", "Validation unavailable"),
+                    probe["cleanup_status"])) + " |")
     (output / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")

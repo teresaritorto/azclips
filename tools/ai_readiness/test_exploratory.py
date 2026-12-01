@@ -139,6 +139,37 @@ class ExploratoryTests(unittest.TestCase):
         self.assertNotIn("--key", task["task"])
         self.assertNotIn("--value", task["task"])
 
+    def test_staging_cleanup_failure_stops_remaining_probes(self):
+        executable = self.root / "az.exe"
+        executable.write_bytes(b"fixture")
+        evidence = {}
+        failed = dict(event(), cleanup_status="failed")
+        with patch("tools.ai_readiness.exploratory.run_process", return_value=failed) as invoke:
+            self.assertFalse(exploratory.check_staged_runtime(executable, executable, self.root, evidence))
+        self.assertEqual(invoke.call_count, 1)
+        self.assertEqual(len(evidence["probes"]), 1)
+        self.assertIn("remaining probes not run", evidence["stopped_reason"])
+
+    def test_staging_startup_failure_retains_validation_and_publishable_cleanup_evidence(self):
+        executable = self.root / "az.exe"
+        executable.write_bytes(b"fixture")
+        evidence = {}
+        failed = dict(event(), exit_code=None, infrastructure_error="Job Object setup failed",
+                      cleanup_status="not-started", target_started=False)
+        self.assertNotIn("validation", failed)
+        with patch("tools.ai_readiness.exploratory.run_process", side_effect=lambda *a, **k: dict(failed)):
+            self.assertFalse(exploratory.check_staged_runtime(executable, executable, self.root, evidence))
+        for probe in evidence["probes"]:
+            self.assertFalse(probe["validation"]["passed"])
+            self.assertEqual(probe["validation"]["reason"], "Subprocess infrastructure failure")
+            self.assertEqual(probe["cleanup_status"], "not-started")
+        record = run._record("run", {"id": "agent-discovery"}, "exploratory")
+        record["staging_preflight"] = evidence
+        reports.write_reports(self.root, {"run_id": "run", "metadata": {}, "results": [record]})
+        saved = json.loads((self.root / "agent-discovery.json").read_text())
+        self.assertEqual(saved["staging_preflight"]["probes"], evidence["probes"])
+        self.assertIn("Subprocess infrastructure failure", (self.root / "report.md").read_text())
+
     def test_help_only_arguments_reject_shell_and_azure_or_config_writes(self):
         for argv in (["--help"], ["config", "set", "--help"]):
             self.assertTrue(discovery_arguments({"argv": argv}))

@@ -97,9 +97,15 @@ def check_staged_runtime(source, staged, root, evidence):
 
             probe = run_process([str(executable), *argv], cwd=state, env=child_environment(state),
                                 oracle=validate, redact_paths=(root, source.parent))
+            if "validation" not in probe:
+                # Startup/Job Object failures return before run_process invokes its oracle.
+                probe["validation"] = validate(probe)
             probe.update(runtime=runtime, scenario_id=scenario,
                          passed=safe_completion(probe) and probe["validation"]["passed"])
             evidence["probes"].append(probe)
+            if probe["cleanup_status"] == "failed":
+                evidence.update(status="fail", stopped_reason="Process-tree cleanup failed; remaining probes not run")
+                return False
     passed = all(probe["passed"] for probe in evidence["probes"])
     evidence["status"] = "pass" if passed else "fail"
     return passed

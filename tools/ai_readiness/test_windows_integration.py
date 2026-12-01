@@ -72,18 +72,20 @@ class WindowsBinaryIntegrationTests(unittest.TestCase):
 
         # Additional staging evidence must not replace or inflate the four baseline cases.
         staging = report["metadata"]["staging_preflight"] = {}
-        negative = report["metadata"]["staging_negative_control"] = {}
+        negative = report["metadata"]["staging_negative_control"] = {
+            "status": "not-run", "expected_status": "fail: sibling extension directories deliberately omitted"}
+        negative_passed = None
         try:
             with tempfile.TemporaryDirectory(prefix="azclips-staging-") as directory:
                 root = Path(directory)
                 staged = exploratory.stage_runtime(executable, root / "task")
                 passed = exploratory.check_staged_runtime(executable, staged, root, staging)
-                # Reproduce the old CLI-directory-only omission, retaining even the shipped help.
-                cli_only = root / "cli-only" / staged.parent.name
-                shutil.copytree(staged.parent, cli_only)
-                negative_passed = exploratory.check_staged_runtime(
-                    executable, cli_only / executable.name, root, negative)
-                negative["expected_status"] = "fail: sibling extension directories deliberately omitted"
+                if passed:
+                    # Reproduce the old CLI-directory-only omission, retaining even the shipped help.
+                    cli_only = root / "cli-only" / staged.parent.name
+                    shutil.copytree(staged.parent, cli_only)
+                    negative_passed = exploratory.check_staged_runtime(
+                        executable, cli_only / executable.name, root, negative)
             staging["state_cleanup"] = "run-owned temporary state removed"
             negative["state_cleanup"] = "run-owned temporary state removed"
         finally:
@@ -99,6 +101,15 @@ class WindowsBinaryIntegrationTests(unittest.TestCase):
             self.assertLessEqual(probe["retained_bytes"], 131072)
         self.assertTrue(all(p["passed"] for p in negative["probes"] if p["runtime"] == "original"))
         self.assertFalse(negative_passed, "Missing sibling extensions must fail discovery outside the checkout")
+        for probe in negative["probes"]:
+            self.assertTrue(probe["target_started"])
+            self.assertIsNone(probe["infrastructure_error"])
+            self.assertFalse(probe["timed_out"])
+            self.assertFalse(probe["output_limited"])
+            self.assertEqual(probe["cleanup_status"], "job-closed")
+        self.assertTrue(any(p["runtime"] == "staged" and not p["validation"]["passed"]
+                            and p["validation"]["reason"] == "Independent contract mismatch"
+                            for p in negative["probes"]))
 
 
 if __name__ == "__main__":
