@@ -66,6 +66,10 @@ class ExploratoryTests(unittest.TestCase):
         self.assertNotIn("secret-answer", str(args))
         for forbidden in ("--allow-all", "--allow-all-tools", "--allow-all-paths", "--yolo"):
             self.assertNotIn(forbidden, args)
+        task = next(t for t in run.load_manifest()["scenarios"] if t["id"] == "agent-discovery")
+        self.assertIn("config set", task["task"])
+        self.assertNotIn("--key", task["task"])
+        self.assertNotIn("--value", task["task"])
 
     def test_help_only_arguments_reject_shell_and_azure_or_config_writes(self):
         for argv in (["--help"], ["config", "set", "--help"]):
