@@ -2,16 +2,18 @@ import os
 import unittest
 from unittest.mock import patch
 
-from adapters import ADAPTERS, assess_adapter, build_prompt, headless_arguments
+from tools.ai_readiness.adapters import ADAPTERS, assess_adapter, build_prompt, headless_arguments
 
 
 class AdapterTests(unittest.TestCase):
     def test_missing_credentials_never_start_sign_in(self):
-        with patch.dict(os.environ, {}, clear=True), patch("adapters.shutil.which", return_value=None):
+        with patch.dict(os.environ, {}, clear=True), patch("tools.ai_readiness.adapters.shutil.which", return_value=None):
             for name in ADAPTERS:
                 with self.subTest(name=name):
                     result = assess_adapter(name)
                     self.assertEqual("blocked", result["status"])
+                    self.assertEqual("prerequisite-check-only", result["integration_kind"])
+                    self.assertFalse(result["execution_implemented"])
                     self.assertIn("interactive sign-in is forbidden", result["blocked_reason"])
                     self.assertFalse(result["settings"]["provider_process_started"])
                     self.assertIsNone(result["observed_version"])
@@ -21,7 +23,7 @@ class AdapterTests(unittest.TestCase):
         for name, adapter in ADAPTERS.items():
             with self.subTest(name=name), patch.dict(
                 os.environ, {adapter.credential: "test-placeholder-not-a-credential"}, clear=True
-            ), patch("adapters.shutil.which", return_value="/disposable/provider"):
+            ), patch("tools.ai_readiness.adapters.shutil.which", return_value="/disposable/provider"):
                 result = assess_adapter(name)
                 self.assertEqual("blocked", result["status"])
                 self.assertIn("Strict zero-shot isolation is blocked", result["blocked_reason"])

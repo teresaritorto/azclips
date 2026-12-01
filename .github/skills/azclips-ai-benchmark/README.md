@@ -11,14 +11,24 @@ Use a **fresh disposable Windows VM with no Azure accounts, real user profiles, 
 ```powershell
 $repo = 'C:\src\azclips' # Absolute checkout path in the disposable VM.
 Set-Location $repo
-dotnet build "$repo\azclips.slnx" --configuration Debug -p:CopilotSkipCliDownload=true
+dotnet restore "$repo\azclips.slnx" --configfile "$repo\NuGet.config" -p:CopilotSkipCliDownload=true
+if ($LASTEXITCODE -ne 0) { throw 'Restore failed; inspect feed/download connectivity before building.' }
+dotnet build "$repo\azclips.slnx" --no-restore --configuration Debug -p:CopilotSkipCliDownload=true
 if ($LASTEXITCODE -ne 0) { throw 'Build failed; do not claim a benchmark result.' }
-python -B -m unittest discover -s "$repo\tools\ai_readiness" -p "test_*.py" -v
-python -B "$repo\tools\ai_readiness\run.py" `
-  --executable "$repo\artifacts\Debug\Core.Cli\az.exe" `
-  --output "$env:TEMP\ai-readiness-results" --agent none `
-  --commit (git -C $repo rev-parse HEAD) --run-id local-smoke --disposable-host
+py -3.12 -B -m unittest discover -s "$repo\tools\ai_readiness" -p "test_*.py" -v
+if ($LASTEXITCODE -ne 0) { throw 'Harness tests failed.' }
+# Opt in only on the fresh disposable Windows host described above.
+$env:AI_READINESS_RUN_WINDOWS_INTEGRATION = '1'
+$env:AI_READINESS_DISPOSABLE_HOST = '1'
+$env:AI_READINESS_WINDOWS_EXECUTABLE = "$repo\artifacts\Debug\Core.Cli\az.exe"
+$env:AI_READINESS_WINDOWS_OUTPUT = Join-Path $env:TEMP ("ai-readiness-" + [guid]::NewGuid().ToString('N'))
+$env:AI_READINESS_COMMIT = git -C $repo rev-parse HEAD
+$env:AI_READINESS_RUN_ID = 'local-windows-none'
+py -3.12 -B -m unittest tools.ai_readiness.test_windows_integration -v
+if ($LASTEXITCODE -ne 0) { throw 'Actual Windows binary validation failed; inspect sanitized reports.' }
 ```
+
+The opt-in acceptance test calls the runner with `agent=none` and the built `az.exe`, without mocked invocation events. It requires Windows and all four local cases to execute and pass, verifies the executable SHA-256, Windows metadata, output/exit/bounds evidence, Job Object cleanup, and the expected blocked/not-applicable counts. Its JSON/Markdown output is the normal benchmark artifact. Ordinary unit-test discovery **skips** this test unless explicitly enabled; that skip and passing synthetic fixtures are **not Windows product validation**. The manual workflow enables it for `none`; provider choices still run only the offline contracts and prerequisite checks.
 
 No Azure or provider credentials are needed. The runner invokes the supplied absolute executable, never `az` from PATH. It creates run-owned temporary state using the source-supported `AZCLIPS_HOME`, seeds telemetry and automatic AI recovery off, and removes that state afterwards. This redirects known AzCLIPs persistence; it does **not** isolate OS brokers or arbitrary programs. Local help, required-argument documentation, invalid global arguments, and structured `version` output are independently checked. Help is text, not assumed JSON. All subprocesses have closed stdin, redirected streams/no TTY, a 20-second deadline, and a combined 128-KiB output limit. Child processes are contained/cleaned up by process groups on POSIX and a Job Object on Windows.
 
@@ -37,11 +47,35 @@ gh workflow run ai-readiness-benchmark.yml --repo teresaritorto/azclips `
 
 The workflow builds once, tests the harness, runs the exact resulting Windows executable, writes a PM/UX job summary, and uploads only `report.md`, `results.json`, and sanitized per-scenario JSON in an `ai-readiness-<run-id>-<agent>` artifact (seven-day retention). Setup/build/runner errors and tested contract failures fail the job; failure artifacts do not claim task success. Blocked scenarios are separate from failures and alone do not fail a run. Raw agent traces, token caches, build logs, and environment dumps are not uploaded.
 
+### Restore diagnosis and outstanding Windows evidence
+
+On 2026-12-01, this Linux coding sandbox reproduced the restore failure with:
+
+```powershell
+dotnet restore "$repo\src\CLI\Core.Cli.csproj" --verbosity minimal -p:CopilotSkipCliDownload=true
+```
+
+The configured source is `public-nuget-proxy` in the root `NuGet.config`:
+`https://pkgs.dev.azure.com/azclitools/public/_packaging/public-nuget-proxy/nuget/v3/index.json`.
+An unauthenticated index request returned **HTTP 200**. The exact failing example was **Microsoft.Extensions.Configuration 10.0.0**, whose package endpoint was:
+
+```text
+https://pkgs.dev.azure.com/azclitools/5147fa83-336e-44ef-bbe0-c86b8ae86cbb/_packaging/47d2a3fc-f560-4396-832d-938176d14dff/nuget/v3/flat2/microsoft.extensions.configuration/10.0.0/microsoft.extensions.configuration.10.0.0.nupkg
+```
+
+That request returned **HTTP 303** to `vm9vsblobprodwus2190.vsblob.vsassets.io`; following the redirect failed with curl error **6: Could not resolve host**. NuGet reported the same host as “Resource temporarily unavailable.” Other packages, including `NuGet.Versioning` 6.13.2 and `System.Reflection.MetadataLoadContext` 9.0.0, failed on other `*.vsblob.vsassets.io` download hosts. This establishes a **network/DNS restriction or resolution failure on the redirected download path in this sandbox**; it is not evidence of a 401/403 feed-authentication problem or a 404/missing package. Complete package availability cannot be certified until the blob download succeeds.
+
+Do not add feed credentials, bypass network controls, replace the approved feed, or disable package/signature validation to work around this. Use an approved environment that can resolve and reach both the configured feed and its redirected package hosts; an authorized environment/network administrator must address sandbox egress restrictions if local restore is required. The workflow now separates restore from `build --no-restore`, so a Windows failure can be attributed to the actual phase. “Offline” describes the credential-free local benchmark tasks after build, not SDK/package installation.
+
+**No actual Windows validation has passed in this coding session.** The host is Linux, Actions lists no registered benchmark workflow on either PR branch, and attempting to dispatch the implementation ref returned **HTTP 403**. Existing coding-agent workflow success is not a Windows benchmark result. No access-control bypass, workflow registration, or merge was attempted.
+
+Concrete next path: an authorized maintainer can dispatch the reviewed workflow once registered, using `agent=none`, or run the disposable-Windows PowerShell sequence above without changing the default branch. The local path does not depend on workflow registration. Retain the tested commit, actual binary SHA-256, four executed local results, Windows/SDK versions, cleanup evidence, and sanitized report; only then replace “Windows unverified” in the PR validation notes with that run's evidence. Keep concurrency and provider scenarios blocked.
+
 ## Provider adapters and current blockers
 
 All three choices reuse the same public task manifest and evaluator definitions: discovery, recovery from the same harness-delivered invalid-argument observation before the first agent action, and a safe local build-information task. Evaluator answers are separate from task text. One worker and one attempt per task are configured; agent concurrency is unrelated to the blocked two-worker deterministic case.
 
-**Real-agent execution is currently blocked for all providers**, even with credentials. The Windows runner has no enforced boundary preventing an agent from reading checked-out source/evaluator answers, modifying files, or reaching other OS stores. A working directory, restricted prompt, approval flag, or `AZCLIPS_HOME` is not that boundary. No weaker exploratory run, WSL/Linux substitution, credentialed smoke test, provider login, or provider process is silently attempted. Version and model observations therefore remain unavailable. The adapter code provides pinned headless argument recipes and prerequisite reports, not a claim that the integrations were executed.
+**Real-agent execution is currently blocked for all providers**, even with credentials. The Windows runner has no enforced boundary preventing an agent from reading checked-out source/evaluator answers, modifying files, or reaching other OS stores. A working directory, restricted prompt, approval flag, or `AZCLIPS_HOME` is not that boundary. No weaker exploratory run, WSL/Linux substitution, credentialed smoke test, provider login, or provider process is silently attempted. Version and model observations therefore remain unavailable. The adapter code provides pinned headless argument recipes and prerequisite reports, **not implemented execution adapters**. Machine metadata explicitly says `integration_kind: prerequisite-check-only` and `execution_implemented: false`.
 
 | Choice | Pinned CLI | Optional workflow secret → adapter environment | Official Windows/platform reference |
 |---|---|---|---|
@@ -54,6 +88,14 @@ These are reviewed version requirements, not automatic installations. An availab
 Platform checks are documentation-backed, not credentialed execution evidence: [Copilot's Windows sandbox is build-dependent](https://docs.github.com/en/copilot/concepts/security-governance-and-network-settings/about-cloud-and-local-sandboxes); [Claude's native Windows commands run unsandboxed](https://code.claude.com/docs/en/sandboxing); and [Gemini's sandbox mechanisms](https://github.com/google-gemini/gemini-cli/blob/v0.71.1/docs/cli/sandbox.md) do not supply a verified native-Windows executable/source separation in this harness. Provider approval settings alone are not OS enforcement.
 
 Do not configure secrets yet merely to remove a blocked result. Before real-agent trials, engineering must supply an enforced Windows execution boundary, stage only the executable and required runtime files inside it, deny access to source/oracles and unrelated credentials, permit only task-required tools, verify the pinned agent and model, and implement/test actual invocation-event capture. Then run a bounded credentialed Windows smoke test. These are remaining blockers, not safety claims made by this harness.
+
+Enabling execution is an implementation task, not a credential toggle. For **each** provider it still requires:
+
+1. A verified disposable native-Windows boundary (for example a separately provisioned isolated VM with evaluator/source outside it), enforced filesystem/credential restrictions, and separately controlled provider-only network access. The current workflow does not provision this.
+2. A real headless process-launch adapter with verified pinned version/model, minimal tool permissions, closed stdin/no TTY, deadlines, output bounds, and descendant cleanup. The present `headless_arguments()` function only constructs an unused command recipe.
+3. Provider-specific event ingestion or a trusted command broker that observes actual AzCLIPs invocations, including arguments, exit codes, output, duration, cancellation, and exposed usage metrics. Final agent prose is not trace evidence.
+4. An enforced common task protocol, including the actual injected error delivered before the first recovery action, independent evaluator execution outside the agent boundary, and tests for missing credentials, denied access, timeouts, traces, and recovery outcomes.
+5. Only after those gates, separately approved provider access and a bounded Windows smoke trial. Copilot needs Copilot entitlement/Requests permission; Claude needs the chosen Anthropic access method; Gemini needs the chosen Gemini API access method. Credentials alone do not implement any of the preceding gates.
 
 Actions minutes/storage may incur charges under the repository's plan. Future real-agent trials also require separately configured provider access and may consume Copilot premium requests, subscription allowances, or billed API tokens. No subscriptions, secrets, or cloud resources are created by this implementation.
 

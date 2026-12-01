@@ -45,16 +45,39 @@ jobs:
           py -3.12 -B -m unittest discover -s "$env:GITHUB_WORKSPACE/tools/ai_readiness" -p "test_*.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build once
-        timeout-minutes: 30
+      - name: Restore from repository-approved feed
+        timeout-minutes: 15
         run: |
-          dotnet build "$env:GITHUB_WORKSPACE/azclips.slnx" --configuration Debug -p:CopilotSkipCliDownload=true
+          dotnet restore "$env:GITHUB_WORKSPACE/azclips.slnx" `
+            --configfile "$env:GITHUB_WORKSPACE/NuGet.config" `
+            -p:CopilotSkipCliDownload=true --verbosity minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build once without another restore
+        timeout-minutes: 15
+        run: |
+          dotnet build "$env:GITHUB_WORKSPACE/azclips.slnx" --no-restore --configuration Debug -p:CopilotSkipCliDownload=true
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path "$env:GITHUB_WORKSPACE/artifacts/Debug/Core.Cli/az.exe")) {
             throw 'The supported build did not produce the expected az.exe.'
           }
 
+      - name: Validate actual Windows binary (agent=none)
+        if: env.BENCHMARK_AGENT == 'none'
+        timeout-minutes: 5
+        env:
+          AI_READINESS_RUN_WINDOWS_INTEGRATION: '1'
+          AI_READINESS_DISPOSABLE_HOST: '1'
+          AI_READINESS_WINDOWS_EXECUTABLE: ${{ github.workspace }}/artifacts/Debug/Core.Cli/az.exe
+          AI_READINESS_WINDOWS_OUTPUT: ${{ runner.temp }}/ai-readiness-results
+          AI_READINESS_COMMIT: ${{ github.sha }}
+          AI_READINESS_RUN_ID: ${{ github.run_id }}
+        run: |
+          py -3.12 -B -m unittest tools.ai_readiness.test_windows_integration -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Run offline contracts and selected adapter preflight
+        if: env.BENCHMARK_AGENT != 'none'
         timeout-minutes: 5
         env:
           # Only the selected provider's credential reaches this step; none is written to disk.

@@ -85,6 +85,8 @@ def assess_adapter(name: str) -> dict:
     )
     return {
         "name": name,
+        "integration_kind": "prerequisite-check-only",
+        "execution_implemented": False,
         "status": "blocked",
         "blocked_reason": " ".join(reasons),
         "required_version": adapter.version,
