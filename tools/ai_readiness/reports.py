@@ -15,19 +15,27 @@ def markdown(value):
 
 
 def summarize(results):
-    attempted = [r for r in results if r["attempts"]]
+    primary = [r for r in results if r["condition"] != "exploratory"]
+    exploratory = [r for r in results if r["condition"] == "exploratory"]
+    attempted = [r for r in primary if r["attempts"]]
+    evidence = [e for r in results for e in r.get("events", [])]
+    evidence += [r["agent_process"] for r in results if r.get("agent_process")]
     return {
-        "successes": sum(r["successes"] for r in results),
-        "attempts": sum(r["attempts"] for r in results),
-        "passed": sum(r["status"] == "pass" for r in results),
+        "successes": sum(r["successes"] for r in primary),
+        "attempts": sum(r["attempts"] for r in primary),
+        "passed": sum(r["status"] == "pass" for r in primary),
+        "exploratory": {"successes": sum(r["successes"] for r in exploratory),
+                        "attempts": sum(r["attempts"] for r in exploratory),
+                        "passed": sum(r["status"] == "pass" for r in exploratory),
+                        "strict_isolation_verified": False},
         "failed": sum(r["status"] == "fail" and r["failure_classification"] not in
                       ("infrastructure", "cancellation") for r in results),
         "blocked": sum(r["status"] == "blocked" for r in results),
         "not_applicable": sum(r["status"] == "not-applicable" for r in results),
         "infrastructure_errors": sum(r["failure_classification"] == "infrastructure" for r in results),
         "cancellations": sum(r["failure_classification"] == "cancellation" for r in results),
-        "prompt_attempts": sum(e["prompt_classification"] == "detected-text" for r in results for e in r.get("events", [])),
-        "timeouts": sum(e["timed_out"] for r in results for e in r.get("events", [])),
+        "prompt_attempts": sum(e["prompt_classification"] == "detected-text" for e in evidence),
+        "timeouts": sum(e["timed_out"] for e in evidence),
         "contract_applicable": sum(r["failure_classification"] not in
                                    ("infrastructure", "cancellation") for r in attempted),
         "first_attempt_successes": None,
@@ -44,7 +52,8 @@ def write_reports(output, report):
     output.mkdir(parents=True, exist_ok=True)
     results = report["results"]
     summary = report["summary"] = summarize(results)
-    durations = [r["metrics"]["elapsed_seconds"] for r in results if r["metrics"]["elapsed_seconds"] is not None]
+    durations = [r["metrics"]["elapsed_seconds"] for r in results
+                 if r["condition"] != "exploratory" and r["metrics"]["elapsed_seconds"] is not None]
     total_elapsed = f"{sum(durations):.3f}" if durations else "unavailable"
     report["execution_status"] = "partially blocked" if summary["blocked"] else "executed"
     if summary["infrastructure_errors"]:
@@ -74,8 +83,9 @@ def write_reports(output, report):
     for result in results:
         observed = result["blocked_reason"] or result["observed_outcome"]
         elapsed = result["metrics"]["elapsed_seconds"]
+        status = result["status"] + (" (exploratory)" if result["condition"] == "exploratory" else "")
         lines.append("| " + " | ".join(markdown(value) for value in
-                     (result["scenario_id"], result["expected_outcome"], observed, result["status"],
+                     (result["scenario_id"], result["expected_outcome"], observed, status,
                       "unavailable" if elapsed is None else f"{elapsed:.3f}")) +
                      f" | {result['scenario_id']}.json |")
     lines += [
@@ -107,4 +117,21 @@ def write_reports(output, report):
         "cloud request, authorization test, or concurrent state-integrity test. Disposable-host acknowledgement "
         "is not a sandbox. Subprocess cleanup is not an agent permission boundary.",
     ]
+    if report["metadata"].get("condition") == "exploratory":
+        exploration = summary["exploratory"]
+        lines += [
+            "", "## Exploratory agent run — not strict evaluation", "",
+            f"Exploratory success: {exploration['successes']}/{exploration['attempts']} attempts "
+            "(excluded from the deterministic outcome and contract-conformance totals above).",
+            "**Condition:** exploratory; **strict_isolation_verified:** false; "
+            "**grading_tamper_resistant:** false.",
+            "The agent had only a local help-invocation MCP tool, with no shell, file, GitHub, or web tools. "
+            "Staging and tool restrictions are organizational/application-level controls, NOT enforced filesystem isolation. "
+            "The same OS identity can access source, evaluator files, results, other processes, and network resources. "
+            "No claim is made that grading is tamper-resistant or that Azure/network access is OS-blocked.",
+            "Only controller-observed staged-executable invocations are graded; agent prose is discarded. "
+            "Strict zero-shot, isolation, authorization, concurrency, and security gates remain **blocked**. "
+            "Claude/Gemini execution and Copilot recovery/local-task adapters remain **blocked**. "
+            "Tokens and observed model identity are unavailable; the configured model is recorded, not independently attested.",
+        ]
     (output / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")

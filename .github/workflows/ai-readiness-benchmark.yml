@@ -24,7 +24,7 @@ on:
   workflow_dispatch:
     inputs:
       agent:
-        description: Agent prerequisite check (real-agent execution requires an enforced isolation boundary)
+        description: none baseline, exploratory Copilot discovery, or blocked Claude/Gemini preflight
         type: choice
         required: true
         default: none
@@ -33,6 +33,14 @@ on:
           - copilot
           - claude
           - gemini
+      exploratory:
+        description: Acknowledge Copilot runs without enforced filesystem/network isolation (manual only)
+        type: boolean
+        default: false
+      model:
+        description: Explicit Copilot model identifier available to your account (required for exploratory execution)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -47,6 +55,7 @@ jobs:
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       BENCHMARK_AGENT: ${{ github.event_name == 'workflow_dispatch' && inputs.agent || 'none' }}
+      BENCHMARK_EXPLORATORY: ${{ github.event_name == 'workflow_dispatch' && inputs.agent == 'copilot' && inputs.exploratory || false }}
 
     steps:
       - name: Checkout
@@ -96,12 +105,40 @@ jobs:
           py -3.12 -B -m unittest tools.ai_readiness.test_windows_integration -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Provision pinned native Copilot for exploratory discovery
+        if: github.event_name == 'workflow_dispatch' && inputs.agent == 'copilot' && inputs.exploratory
+        timeout-minutes: 3
+        run: |
+          $directory = Join-Path $env:RUNNER_TEMP 'ai-readiness-copilot'
+          New-Item -ItemType Directory -Force -Path $directory | Out-Null
+          $archive = Join-Path $directory 'copilot.zip'
+          Invoke-WebRequest 'https://github.com/github/copilot-cli/releases/download/v1.0.118/copilot-win32-x64.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'e4e93ea46f8d2062b5a6bc892ad8b768a4f84f203395e0e4ba314b1a37645e0b') {
+            throw 'Pinned Copilot archive hash mismatch.'
+          }
+          Expand-Archive $archive -DestinationPath $directory
+          if (-not (Test-Path (Join-Path $directory 'copilot.exe'))) { throw 'Native Copilot executable missing.' }
+
+      - name: Run exploratory Copilot discovery
+        if: github.event_name == 'workflow_dispatch' && inputs.agent == 'copilot' && inputs.exploratory
+        timeout-minutes: 5
+        env:
+          # Only this manually opted-in step receives the selected Copilot token.
+          COPILOT_GITHUB_TOKEN: ${{ github.event_name == 'workflow_dispatch' && inputs.agent == 'copilot' && inputs.exploratory && secrets.AI_BENCHMARK_COPILOT_TOKEN || '' }}
+          BENCHMARK_MODEL: ${{ inputs.model }}
+        run: |
+          py -3.12 -B "$env:GITHUB_WORKSPACE/tools/ai_readiness/exploratory.py" `
+            --executable "$env:GITHUB_WORKSPACE/artifacts/Debug/Core.Cli/az.exe" `
+            --copilot "$env:RUNNER_TEMP/ai-readiness-copilot/copilot.exe" `
+            --output "$env:RUNNER_TEMP/ai-readiness-results" --model "$env:BENCHMARK_MODEL" `
+            --commit "$env:GITHUB_SHA" --run-id "$env:GITHUB_RUN_ID"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Run offline contracts and selected adapter preflight
-        if: github.event_name == 'workflow_dispatch' && env.BENCHMARK_AGENT != 'none'
+        if: github.event_name == 'workflow_dispatch' && env.BENCHMARK_AGENT != 'none' && !(inputs.agent == 'copilot' && inputs.exploratory)
         timeout-minutes: 5
         env:
           # Manual-only step and credentials; PR validation never receives provider secrets.
-          COPILOT_GITHUB_TOKEN: ${{ github.event_name == 'workflow_dispatch' && inputs.agent == 'copilot' && secrets.AI_BENCHMARK_COPILOT_TOKEN || '' }}
           ANTHROPIC_API_KEY: ${{ github.event_name == 'workflow_dispatch' && inputs.agent == 'claude' && secrets.AI_BENCHMARK_ANTHROPIC_API_KEY || '' }}
           GEMINI_API_KEY: ${{ github.event_name == 'workflow_dispatch' && inputs.agent == 'gemini' && secrets.AI_BENCHMARK_GEMINI_API_KEY || '' }}
         run: |
@@ -125,6 +162,8 @@ jobs:
             $failure = @{
               schema_version = 1
               run_id = $env:GITHUB_RUN_ID
+              condition = $(if ($env:BENCHMARK_EXPLORATORY -eq 'true') { 'exploratory' } else { $env:BENCHMARK_AGENT })
+              strict_isolation_verified = $false
               execution_status = 'infrastructure failure'
               metadata = @{
                 commit = $env:GITHUB_SHA
@@ -144,7 +183,8 @@ jobs:
               results = @(@{
                 run_id = $env:GITHUB_RUN_ID
                 scenario_id = 'infrastructure'
-                condition = $env:BENCHMARK_AGENT
+                condition = $(if ($env:BENCHMARK_EXPLORATORY -eq 'true') { 'exploratory' } else { $env:BENCHMARK_AGENT })
+                strict_isolation_verified = $false
                 status = 'fail'
                 failure_classification = 'infrastructure'
                 expected_outcome = 'Build and runner produce a complete benchmark report.'
