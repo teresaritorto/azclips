@@ -1,5 +1,6 @@
 import argparse
 import copy
+import io
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from tools.ai_readiness import evaluator, reports, run
+from tools.ai_readiness import evaluator, process, reports, run
 from tools.ai_readiness.process import child_environment, run_process
 from tools.ai_readiness.sanitize import sanitize, sanitize_tree
 
@@ -191,7 +192,32 @@ class ProcessTests(WorkspaceTest):
         result = run_process([str(self.root / "missing")], cwd=self.root, env=child_environment(self.root))
         self.assertIsNotNone(result["infrastructure_error"])
         self.assertIsNone(result["exit_code"])
-        self.assertEqual(result["cleanup_status"], "not-started")
+        self.assertFalse(result["target_started"])
+        self.assertEqual(result["cleanup_status"], "job-closed" if os.name == "nt" else "not-started")
+        if os.name == "nt":
+            self.assertFalse(result["target_started"])
+            self.assertEqual(result["wrapper_exit_code"], 125)
+
+    def test_target_exit_125_is_not_a_launch_failure(self):
+        result = self.invoke("import sys; print('F'); print('F', file=sys.stderr); sys.exit(125)")
+        self.assertEqual(result["exit_code"], 125)
+        self.assertIsNone(result["infrastructure_error"])
+        self.assertTrue(result["target_started"])
+        self.assertEqual(result["stdout"].strip(), "F")
+        self.assertEqual(result["stderr"].strip(), "F")
+        if os.name == "nt":
+            self.assertEqual(result["cleanup_status"], "job-closed")
+            self.assertEqual(result["wrapper_exit_code"], 125)
+        else:
+            self.assertIn(result["cleanup_status"], ("terminated", "no-remaining-process-group"))
+
+    def test_stdin_is_an_eof_pipe_not_a_character_device(self):
+        result = self.invoke(
+            "import os,stat,sys; print(stat.S_ISFIFO(os.fstat(0).st_mode),"
+            "repr(sys.stdin.read(1)), repr(sys.stdin.read(1)), sys.stdin.isatty())")
+        self.assertEqual(result["exit_code"], 0)
+        self.assertIn("True '' '' False", result["stdout"])
+        self.assertIsNone(result["infrastructure_error"])
 
     def test_bad_limits_rejected(self):
         with self.assertRaises(ValueError):
@@ -268,6 +294,55 @@ class ProcessTests(WorkspaceTest):
         self.assertIsNotNone(processes[0].poll())
         self.assertTrue(processes[0].stdout.closed)
         self.assertTrue(processes[0].stderr.closed)
+
+
+class GatedWorkerTests(WorkspaceTest):
+    def worker(self, argv, payload=None):
+        read_fd, write_fd = os.pipe()
+        try:
+            if payload is None:
+                payload = (json.dumps({"argv": argv}) + "\n").encode()
+            request = io.TextIOWrapper(io.BytesIO(payload))
+            with request, tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr, patch.object(
+                    sys, "stdin", request), patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr):
+                code = process._gated_worker(write_fd)
+                write_fd = None
+                stdout.seek(0)
+                stderr.seek(0)
+                return code, os.read(read_fd, 2), stdout.read(), stderr.read()
+        finally:
+            os.close(read_fd)
+            if write_fd is not None:
+                try:
+                    os.close(write_fd)
+                except OSError:
+                    pass
+
+    def test_worker_launch_failure_has_separate_status(self):
+        code, status, stdout, stderr = self.worker([str(self.root / "missing")])
+        self.assertEqual(code, 125)
+        self.assertEqual(status, b"F")
+        self.assertEqual((stdout, stderr), (b"", b""))
+
+    def test_worker_preserves_real_exit_125_and_target_stderr(self):
+        code, status, stdout, stderr = self.worker([
+            sys.executable, "-c", "import sys; print('target-output'); print('target-error',file=sys.stderr); sys.exit(125)"])
+        self.assertEqual(code, 125)
+        self.assertEqual(status, b"S")
+        self.assertIn(b"target-output", stdout)
+        self.assertIn(b"target-error", stderr)
+
+    def test_worker_provides_eof_without_a_tty(self):
+        code, status, stdout, _ = self.worker([
+            sys.executable, "-c", "import sys; print(repr(sys.stdin.read()),sys.stdin.isatty())"])
+        self.assertEqual((code, status), (0, b"S"))
+        self.assertIn(b"'' False", stdout)
+
+    def test_worker_rejects_invalid_or_unterminated_requests_without_launch_status(self):
+        for payload in (b'{"argv":[]}\n', b'{"argv":[1]}\n', b'{"argv":[]}', b"x" * 32769):
+            with self.subTest(payload=payload[:40]):
+                code, status, stdout, stderr = self.worker([], payload=payload)
+                self.assertEqual((code, status, stdout, stderr), (2, b"", b"", b""))
 
 
 class RunnerTests(WorkspaceTest):

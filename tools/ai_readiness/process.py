@@ -131,6 +131,27 @@ def _cleanup_process(proc, job, threads=()):
     return cleanup
 
 
+def _start_gated_worker(*, cwd, env, options):
+    import msvcrt
+
+    read_fd, write_fd = os.pipe()
+    try:
+        handle = msvcrt.get_osfhandle(write_fd)
+        os.set_handle_inheritable(handle, True)
+        startup = subprocess.STARTUPINFO()
+        startup.lpAttributeList = {"handle_list": [handle]}
+        proc = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--gated-worker", str(handle)],
+            cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, shell=False, startupinfo=startup, **options)
+    except BaseException:
+        os.close(read_fd)
+        raise
+    finally:
+        os.close(write_fd)
+    return proc, os.fdopen(read_fd, "rb", buffering=0)
+
+
 def run_process(argv, *, cwd, env, timeout_seconds=20, byte_limit=131072, redact_paths=(), oracle=None):
     if timeout_seconds <= 0 or byte_limit <= 0:
         raise ValueError("timeout and byte limit must be positive")
@@ -139,14 +160,15 @@ def run_process(argv, *, cwd, env, timeout_seconds=20, byte_limit=131072, redact
         "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
     job = None
     proc = None
+    launch_stream = None
     try:
-        command = argv
         if os.name == "nt":
             job = WindowsJob()
-            command = [sys.executable, os.path.abspath(__file__), "--gated-worker"]
-        proc = subprocess.Popen(
-            command, cwd=cwd, env=env, stdin=subprocess.PIPE if job else subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, shell=False, **options)
+            proc, launch_stream = _start_gated_worker(cwd=cwd, env=env, options=options)
+        else:
+            proc = subprocess.Popen(
+                argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, shell=False, **options)
         if job:
             # The worker cannot launch the executable until assignment succeeds.
             job.assign(proc)
@@ -154,16 +176,21 @@ def run_process(argv, *, cwd, env, timeout_seconds=20, byte_limit=131072, redact
             if len(payload) > 32768:
                 raise OSError("Worker payload exceeds bound")
             proc.stdin.write(payload)
-            proc.stdin.close()
+        proc.stdin.close()
     except OSError as exc:
         cleanup = _cleanup_process(proc, job)
+        if launch_stream:
+            launch_stream.close()
         return {"argv": [sanitize(x, redact_paths) for x in argv], "stdout": "", "stderr": "",
-                "exit_code": None, "duration_seconds": time.monotonic() - started,
+                "exit_code": None, "wrapper_exit_code": proc.returncode if job and proc else None,
+                "target_started": False, "duration_seconds": time.monotonic() - started,
                 "stdout_bytes": 0, "stderr_bytes": 0, "retained_bytes": 0,
                 "timed_out": False, "output_limited": False, "cleanup_status": cleanup,
                 "prompt_classification": "unknown", "infrastructure_error": sanitize(exc, redact_paths)}
     except BaseException:
         _cleanup_process(proc, job)
+        if launch_stream:
+            launch_stream.close()
         raise
     buffers = {"stdout": bytearray(), "stderr": bytearray()}
     counts = {"stdout": 0, "stderr": 0}
@@ -190,6 +217,16 @@ def run_process(argv, *, cwd, env, timeout_seconds=20, byte_limit=131072, redact
 
     threads = [threading.Thread(target=consume, args=(name, stream), daemon=True)
                for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr))]
+    launch_status = bytearray()
+
+    def consume_launch_status():
+        try:
+            launch_status.extend(launch_stream.read(1))
+        except (OSError, ValueError):
+            pass
+
+    if launch_stream:
+        threads.append(threading.Thread(target=consume_launch_status, daemon=True))
     timed_out = False
     deadline = started + timeout_seconds
     try:
@@ -206,6 +243,8 @@ def run_process(argv, *, cwd, env, timeout_seconds=20, byte_limit=131072, redact
             time.sleep(0.01)
     finally:
         cleanup = _cleanup_process(proc, job, threads)
+        if launch_stream and not threads[-1].is_alive():
+            launch_stream.close()
     with lock:
         stdout = bytes(buffers["stdout"]).decode("utf-8", errors="replace")
         stderr = bytes(buffers["stderr"]).decode("utf-8", errors="replace")
@@ -214,13 +253,20 @@ def run_process(argv, *, cwd, env, timeout_seconds=20, byte_limit=131072, redact
     prompt = bool(re.search(
         r"(?i)(?:enter (?:the )?(?:code|password)|device.?code|open (?:a |the )?browser|"
         r"\[y/n\]|\(y/n\)|press (?:enter|any key)|microsoft\.com/devicelogin)", stdout + "\n" + stderr))
+    launch_error = None
+    if job and launch_status != b"S":
+        launch_error = ("Gated worker could not launch executable" if launch_status == b"F"
+                        else "Gated worker did not confirm target launch")
     result = {"argv": [sanitize(x, redact_paths) for x in argv],
             "stdout": stdout, "stderr": stderr,
-            "exit_code": proc.returncode, "duration_seconds": time.monotonic() - started,
+            "exit_code": None if launch_error else proc.returncode,
+            "wrapper_exit_code": proc.returncode if job else None,
+            "target_started": (True if not launch_error else False if launch_status == b"F" else None),
+            "duration_seconds": time.monotonic() - started,
             "stdout_bytes": result_counts["stdout"], "stderr_bytes": result_counts["stderr"],
             "retained_bytes": retained, "timed_out": timed_out, "output_limited": exceeded.is_set(),
             "cleanup_status": cleanup, "prompt_classification": "detected-text" if prompt else "unknown",
-            "infrastructure_error": "Gated worker could not launch executable" if job and proc.returncode == 125 else None}
+            "infrastructure_error": launch_error}
     if oracle is not None:
         result["validation"] = oracle(result)
     result["stdout"] = sanitize(stdout, redact_paths)
@@ -228,17 +274,34 @@ def run_process(argv, *, cwd, env, timeout_seconds=20, byte_limit=131072, redact
     return result
 
 
-if __name__ == "__main__":
-    if sys.argv[1:] != ["--gated-worker"]:
-        raise SystemExit(2)
-    payload = sys.stdin.buffer.readline(32769)
-    if len(payload) > 32768 or not payload.endswith(b"\n"):
-        raise SystemExit(2)
-    arguments = json.loads(payload)["argv"]
-    if not isinstance(arguments, list) or not all(isinstance(x, str) for x in arguments):
-        raise SystemExit(2)
+def _gated_worker(status_fd):
+    # Only the trusted worker owns this channel; the target must not inherit it.
+    os.set_inheritable(status_fd, False)
     try:
-        child = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr, shell=False)
-    except OSError:
-        raise SystemExit(125)
-    raise SystemExit(child.wait())
+        payload = sys.stdin.buffer.readline(32769)
+        if len(payload) > 32768 or not payload.endswith(b"\n"):
+            return 2
+        arguments = json.loads(payload)["argv"]
+        if not isinstance(arguments, list) or not arguments or not all(isinstance(x, str) for x in arguments):
+            return 2
+        try:
+            child = subprocess.Popen(arguments, stdin=subprocess.PIPE, stdout=sys.stdout, stderr=sys.stderr, shell=False)
+        except OSError:
+            os.write(status_fd, b"F")
+            return 125
+        child.stdin.close()
+        os.write(status_fd, b"S")
+    finally:
+        os.close(status_fd)
+    return child.wait()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3 or sys.argv[1] != "--gated-worker":
+        raise SystemExit(2)
+    if os.name == "nt":
+        import msvcrt
+        status_fd = msvcrt.open_osfhandle(int(sys.argv[2]), os.O_WRONLY | os.O_BINARY)
+    else:
+        status_fd = int(sys.argv[2])
+    raise SystemExit(_gated_worker(status_fd))
