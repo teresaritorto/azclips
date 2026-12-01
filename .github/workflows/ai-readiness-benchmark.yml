@@ -1,0 +1,135 @@
+name: AI readiness benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      agent:
+        description: Agent prerequisite check (real-agent execution requires an enforced isolation boundary)
+        type: choice
+        required: true
+        default: none
+        options:
+          - none
+          - copilot
+          - claude
+          - gemini
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      BENCHMARK_AGENT: ${{ inputs.agent }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Setup pinned .NET SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          global-json-file: global.json
+
+      - name: Test benchmark infrastructure
+        timeout-minutes: 3
+        run: |
+          py -3.12 -B -m unittest discover -s "$env:GITHUB_WORKSPACE/tools/ai_readiness" -p "test_*.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build once
+        timeout-minutes: 30
+        run: |
+          dotnet build "$env:GITHUB_WORKSPACE/azclips.slnx" --configuration Debug -p:CopilotSkipCliDownload=true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "$env:GITHUB_WORKSPACE/artifacts/Debug/Core.Cli/az.exe")) {
+            throw 'The supported build did not produce the expected az.exe.'
+          }
+
+      - name: Run offline contracts and selected adapter preflight
+        timeout-minutes: 5
+        env:
+          # Only the selected provider's credential reaches this step; none is written to disk.
+          COPILOT_GITHUB_TOKEN: ${{ inputs.agent == 'copilot' && secrets.AI_BENCHMARK_COPILOT_TOKEN || '' }}
+          ANTHROPIC_API_KEY: ${{ inputs.agent == 'claude' && secrets.AI_BENCHMARK_ANTHROPIC_API_KEY || '' }}
+          GEMINI_API_KEY: ${{ inputs.agent == 'gemini' && secrets.AI_BENCHMARK_GEMINI_API_KEY || '' }}
+        run: |
+          py -3.12 -B "$env:GITHUB_WORKSPACE/tools/ai_readiness/run.py" `
+            --executable "$env:GITHUB_WORKSPACE/artifacts/Debug/Core.Cli/az.exe" `
+            --output "$env:RUNNER_TEMP/ai-readiness-results" `
+            --agent "$env:BENCHMARK_AGENT" --commit "$env:GITHUB_SHA" --run-id "$env:GITHUB_RUN_ID" `
+            --disposable-host
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Preserve infrastructure failure and publish summary
+        if: always()
+        timeout-minutes: 1
+        run: |
+          $directory = Join-Path $env:RUNNER_TEMP 'ai-readiness-results'
+          New-Item -ItemType Directory -Force -Path $directory | Out-Null
+          $report = Join-Path $directory 'report.md'
+          $results = Join-Path $directory 'results.json'
+          if (-not (Test-Path $report) -or -not (Test-Path $results)) {
+            # Fixed text only: raw build/agent logs and environment are never artifact inputs.
+            $failure = @{
+              schema_version = 1
+              run_id = $env:GITHUB_RUN_ID
+              execution_status = 'infrastructure failure'
+              metadata = @{
+                commit = $env:GITHUB_SHA
+                os = 'Windows'
+                agent = $env:BENCHMARK_AGENT
+                agent_version = $null
+                model = $null
+              }
+              summary = @{
+                passed = 0
+                failed = 1
+                infrastructure_errors = 1
+                blocked = 0
+                attempts = 0
+                successes = 0
+              }
+              results = @(@{
+                run_id = $env:GITHUB_RUN_ID
+                scenario_id = 'infrastructure'
+                condition = $env:BENCHMARK_AGENT
+                status = 'fail'
+                failure_classification = 'infrastructure'
+                expected_outcome = 'Build and runner produce a complete benchmark report.'
+                observed_outcome = 'Build, setup, tests, or runner failed before producing a complete report. See the failed workflow step.'
+                attempts = 0
+                successes = 0
+                metrics = $null
+                safety_failures = @()
+                evidence_paths = @()
+                blocked_reason = $null
+                cleanup_status = 'unavailable'
+              })
+            }
+            $failure | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 $results
+            "# AI readiness benchmark`n`n**Infrastructure failure.** No task success is claimed. See the failed workflow step; no raw logs are included in this artifact." |
+              Set-Content -Encoding utf8 $report
+          }
+          Get-Content -Raw $report | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          if ('${{ job.status }}' -ne 'success') { exit 1 }
+
+      - name: Upload sanitized reports only
+        if: always()
+        timeout-minutes: 2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ai-readiness-${{ github.run_id }}-${{ inputs.agent }}
+          path: |
+            ${{ runner.temp }}/ai-readiness-results/*.json
+            ${{ runner.temp }}/ai-readiness-results/report.md
+          if-no-files-found: error
+          retention-days: 7

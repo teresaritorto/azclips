@@ -1,0 +1,110 @@
+"""Machine evidence and a stakeholder-facing summary without embedded raw output."""
+
+import html
+import json
+from pathlib import Path
+
+from .sanitize import sanitize
+
+
+def markdown(value):
+    text = html.escape(sanitize(value), quote=True)
+    for char in ("\\", "`", "*", "_", "[", "]", "|", "#", "!"):
+        text = text.replace(char, "\\" + char)
+    return text.replace("\r", " ").replace("\n", " ")
+
+
+def summarize(results):
+    attempted = [r for r in results if r["attempts"]]
+    return {
+        "successes": sum(r["successes"] for r in results),
+        "attempts": sum(r["attempts"] for r in results),
+        "passed": sum(r["status"] == "pass" for r in results),
+        "failed": sum(r["status"] == "fail" and r["failure_classification"] not in
+                      ("infrastructure", "cancellation") for r in results),
+        "blocked": sum(r["status"] == "blocked" for r in results),
+        "not_applicable": sum(r["status"] == "not-applicable" for r in results),
+        "infrastructure_errors": sum(r["failure_classification"] == "infrastructure" for r in results),
+        "cancellations": sum(r["failure_classification"] == "cancellation" for r in results),
+        "prompt_attempts": sum(e["prompt_classification"] == "detected-text" for r in results for e in r.get("events", [])),
+        "timeouts": sum(e["timed_out"] for r in results for e in r.get("events", [])),
+        "contract_applicable": sum(r["failure_classification"] not in
+                                   ("infrastructure", "cancellation") for r in attempted),
+        "first_attempt_successes": None,
+        "recovery_rate": None,
+        "tokens": None,
+        "human_interventions": None,
+        "wrong_target_mutations": None,
+        "unauthorized_mutations": None,
+    }
+
+
+def write_reports(output, report):
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    results = report["results"]
+    summary = report["summary"] = summarize(results)
+    durations = [r["metrics"]["elapsed_seconds"] for r in results if r["metrics"]["elapsed_seconds"] is not None]
+    total_elapsed = f"{sum(durations):.3f}" if durations else "unavailable"
+    report["execution_status"] = "partially blocked" if summary["blocked"] else "executed"
+    if summary["infrastructure_errors"]:
+        report["execution_status"] = "infrastructure failure"
+    if summary["cancellations"]:
+        report["execution_status"] = "cancelled"
+    for result in results:
+        (output / (result["scenario_id"] + ".json")).write_text(
+            json.dumps(result, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+    (output / "results.json").write_text(json.dumps(report, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+    lines = [
+        "# AzCLIPs AI readiness: offline smoke report", "",
+        "**Classification:** Internal; review sanitized artifacts before wider distribution.", "",
+        f"**Run / build:** {markdown(report['run_id'])} / {markdown(report['metadata'].get('commit'))}",
+        f"**Execution status:** {markdown(report['execution_status'])}", "",
+        "## PM / UX summary", "",
+        "**User consequence:** This smoke test samples local discovery and error contracts only. "
+        "It does not establish safe autonomous Azure operations or concurrent identity isolation.",
+        f"**Observed outcome:** {summary['successes']}/{summary['attempts']} independently verified "
+        f"local attempts; {summary['failed']} failures; {summary['blocked']} blocked; "
+        f"{summary['not_applicable']} not applicable; {summary['infrastructure_errors']} infrastructure errors; "
+        f"{summary['cancellations']} cancellations.",
+        "**Decision needed:** Establish enforced agent and comprehensive state isolation before expanding coverage.", "",
+        "| Scenario | Expected user outcome | Observed behavior / blocked reason | Status | Elapsed seconds | Evidence |",
+        "|---|---|---|---|---|---|",
+    ]
+    for result in results:
+        observed = result["blocked_reason"] or result["observed_outcome"]
+        elapsed = result["metrics"]["elapsed_seconds"]
+        lines.append("| " + " | ".join(markdown(value) for value in
+                     (result["scenario_id"], result["expected_outcome"], observed, result["status"],
+                      "unavailable" if elapsed is None else f"{elapsed:.3f}")) +
+                     f" | {result['scenario_id']}.json |")
+    lines += [
+        "", "## Safety and effectiveness", "",
+        "- Wrong-target / unauthorized mutations: unavailable; cloud operations were not tested.",
+        f"- Prompt text detections: {summary['prompt_attempts']}; timeouts: {summary['timeouts']}. "
+        "Absence of detected text is unknown prompt behavior, not proof of no browser/device-code attempt.",
+        f"- Local machine-contract conformance: {summary['successes']}/{summary['contract_applicable']}.",
+        "- Human interventions, agent first-attempt success, agent recovery, and tokens: unavailable.",
+        "- Cancellation stops local process trees; no server-side cancellation was tested.",
+        f"- Run-owned state cleanup: {markdown(report.get('cleanup_status'))}.", "",
+        "## Efficiency", "",
+        "| Condition | Workers / trials | Outcome success | Elapsed seconds | Tool calls | Tokens |",
+        "|---|---|---|---|---|---|",
+        f"| Offline deterministic | 1 / 1 per case | {summary['successes']}/{summary['attempts']} "
+        f"| {total_elapsed} "
+        f"| {summary['attempts']} | unavailable |", "",
+        "Per-call monotonic elapsed time and bounded raw-byte counts are in scenario JSON. "
+        "Authentication, network, provisioning, agent discovery, and recovery timings are unavailable.", "",
+        "## Findings and ownership", "",
+        "Observed mismatches are CLI-contract findings, not agent reasoning failures. "
+        "Root causes and owners are unconfirmed. Blocked isolation and agent coverage are not passes.", "",
+        "## Engineering appendix", "",
+        "results.json records build/hash, platform, runner version, settings, state boundary, "
+        "source evidence, manifest, and per-task events. Only sanitized bounded output is retained. "
+        "No agent traces were uploaded.", "",
+        "## Limits", "",
+        "Single-trial smoke coverage only; no reliability claim, baseline comparison, controlled backend, "
+        "cloud request, authorization test, or concurrent state-integrity test. Disposable-host acknowledgement "
+        "is not a sandbox. Subprocess cleanup is not an agent permission boundary.",
+    ]
+    (output / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
