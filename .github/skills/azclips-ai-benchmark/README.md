@@ -10,6 +10,7 @@ Use a **fresh disposable Windows VM with no Azure accounts, real user profiles, 
 
 ```powershell
 $repo = 'C:\src\azclips' # Absolute checkout path in the disposable VM.
+Set-Location $repo
 dotnet build "$repo\azclips.slnx" --configuration Debug -p:CopilotSkipCliDownload=true
 if ($LASTEXITCODE -ne 0) { throw 'Build failed; do not claim a benchmark result.' }
 python -B -m unittest discover -s "$repo\tools\ai_readiness" -p "test_*.py" -v

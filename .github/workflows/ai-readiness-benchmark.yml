@@ -92,7 +92,7 @@ jobs:
               }
               summary = @{
                 passed = 0
-                failed = 1
+                failed = 0
                 infrastructure_errors = 1
                 blocked = 0
                 attempts = 0
