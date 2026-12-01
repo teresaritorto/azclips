@@ -1,0 +1,218 @@
+name: AI readiness benchmark
+
+on:
+  pull_request:
+    branches:
+      - teresaritorto-ai-benchmark-skill
+    paths:
+      - '.github/workflows/ai-readiness-benchmark.yml'
+      - '.github/skills/azclips-ai-benchmark/**'
+      - 'tools/ai_readiness/**'
+      - 'tools/ExtensionSidecar/**'
+      - 'tools/Help/**'
+      - 'src/**'
+      - 'Agent/**'
+      - 'TUI/**'
+      - 'tests/**'
+      - 'build/**'
+      - 'azclips.slnx'
+      - 'global.json'
+      - 'NuGet.config'
+      - 'Shared.props'
+      - 'Directory.*.props'
+      - 'Directory.*.targets'
+  workflow_dispatch:
+    inputs:
+      agent:
+        description: none baseline, exploratory Copilot discovery, or blocked Claude/Gemini preflight
+        type: choice
+        required: true
+        default: none
+        options:
+          - none
+          - copilot
+          - claude
+          - gemini
+      exploratory:
+        description: Acknowledge Copilot runs without enforced filesystem/network isolation (manual only)
+        type: boolean
+        default: false
+      model:
+        description: Explicit Copilot model identifier available to your account (required for exploratory execution)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      BENCHMARK_AGENT: ${{ github.event_name == 'workflow_dispatch' && inputs.agent || 'none' }}
+      BENCHMARK_EXPLORATORY: ${{ github.event_name == 'workflow_dispatch' && inputs.agent == 'copilot' && inputs.exploratory || false }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Setup pinned .NET SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          global-json-file: global.json
+
+      - name: Test benchmark infrastructure
+        timeout-minutes: 3
+        run: |
+          py -3.12 -B -m unittest discover -s "$env:GITHUB_WORKSPACE/tools/ai_readiness" -p "test_*.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Restore from repository-approved feed
+        timeout-minutes: 15
+        run: |
+          dotnet restore "$env:GITHUB_WORKSPACE/azclips.slnx" `
+            --configfile "$env:GITHUB_WORKSPACE/NuGet.config" `
+            -p:CopilotSkipCliDownload=true --verbosity minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build once without another restore
+        timeout-minutes: 15
+        run: |
+          dotnet build "$env:GITHUB_WORKSPACE/azclips.slnx" --no-restore --configuration Debug -p:CopilotSkipCliDownload=true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "$env:GITHUB_WORKSPACE/artifacts/Debug/Core.Cli/az.exe")) {
+            throw 'The supported build did not produce the expected az.exe.'
+          }
+
+      - name: Validate actual Windows binary and staged discovery (agent=none)
+        if: github.event_name == 'pull_request' || env.BENCHMARK_AGENT == 'none'
+        timeout-minutes: 5
+        env:
+          AI_READINESS_RUN_WINDOWS_INTEGRATION: '1'
+          AI_READINESS_DISPOSABLE_HOST: '1'
+          AI_READINESS_WINDOWS_EXECUTABLE: ${{ github.workspace }}/artifacts/Debug/Core.Cli/az.exe
+          AI_READINESS_WINDOWS_OUTPUT: ${{ runner.temp }}/ai-readiness-results
+          AI_READINESS_COMMIT: ${{ github.sha }}
+          AI_READINESS_RUN_ID: ${{ github.run_id }}
+        run: |
+          py -3.12 -B -m unittest tools.ai_readiness.test_windows_integration -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Provision pinned native Copilot for exploratory discovery
+        if: github.event_name == 'workflow_dispatch' && inputs.agent == 'copilot' && inputs.exploratory
+        timeout-minutes: 3
+        run: |
+          $directory = Join-Path $env:RUNNER_TEMP 'ai-readiness-copilot'
+          New-Item -ItemType Directory -Force -Path $directory | Out-Null
+          $archive = Join-Path $directory 'copilot.zip'
+          Invoke-WebRequest 'https://github.com/github/copilot-cli/releases/download/v1.0.118/copilot-win32-x64.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'e4e93ea46f8d2062b5a6bc892ad8b768a4f84f203395e0e4ba314b1a37645e0b') {
+            throw 'Pinned Copilot archive hash mismatch.'
+          }
+          Expand-Archive $archive -DestinationPath $directory
+          if (-not (Test-Path (Join-Path $directory 'copilot.exe'))) { throw 'Native Copilot executable missing.' }
+
+      - name: Run exploratory Copilot discovery
+        if: github.event_name == 'workflow_dispatch' && inputs.agent == 'copilot' && inputs.exploratory
+        timeout-minutes: 5
+        env:
+          # Only this manually opted-in step receives the selected Copilot token.
+          COPILOT_GITHUB_TOKEN: ${{ github.event_name == 'workflow_dispatch' && inputs.agent == 'copilot' && inputs.exploratory && secrets.AI_BENCHMARK_COPILOT_TOKEN || '' }}
+          BENCHMARK_MODEL: ${{ inputs.model }}
+        run: |
+          py -3.12 -B "$env:GITHUB_WORKSPACE/tools/ai_readiness/exploratory.py" `
+            --executable "$env:GITHUB_WORKSPACE/artifacts/Debug/Core.Cli/az.exe" `
+            --copilot "$env:RUNNER_TEMP/ai-readiness-copilot/copilot.exe" `
+            --output "$env:RUNNER_TEMP/ai-readiness-results" --model "$env:BENCHMARK_MODEL" `
+            --commit "$env:GITHUB_SHA" --run-id "$env:GITHUB_RUN_ID"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run offline contracts and selected adapter preflight
+        if: github.event_name == 'workflow_dispatch' && env.BENCHMARK_AGENT != 'none' && !(inputs.agent == 'copilot' && inputs.exploratory)
+        timeout-minutes: 5
+        env:
+          # Manual-only step and credentials; PR validation never receives provider secrets.
+          ANTHROPIC_API_KEY: ${{ github.event_name == 'workflow_dispatch' && inputs.agent == 'claude' && secrets.AI_BENCHMARK_ANTHROPIC_API_KEY || '' }}
+          GEMINI_API_KEY: ${{ github.event_name == 'workflow_dispatch' && inputs.agent == 'gemini' && secrets.AI_BENCHMARK_GEMINI_API_KEY || '' }}
+        run: |
+          py -3.12 -B "$env:GITHUB_WORKSPACE/tools/ai_readiness/run.py" `
+            --executable "$env:GITHUB_WORKSPACE/artifacts/Debug/Core.Cli/az.exe" `
+            --output "$env:RUNNER_TEMP/ai-readiness-results" `
+            --agent "$env:BENCHMARK_AGENT" --commit "$env:GITHUB_SHA" --run-id "$env:GITHUB_RUN_ID" `
+            --disposable-host
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Preserve infrastructure failure and publish summary
+        if: always()
+        timeout-minutes: 1
+        run: |
+          $directory = Join-Path $env:RUNNER_TEMP 'ai-readiness-results'
+          New-Item -ItemType Directory -Force -Path $directory | Out-Null
+          $report = Join-Path $directory 'report.md'
+          $results = Join-Path $directory 'results.json'
+          if (-not (Test-Path $report) -or -not (Test-Path $results)) {
+            # Fixed text only: raw build/agent logs and environment are never artifact inputs.
+            $failure = @{
+              schema_version = 1
+              run_id = $env:GITHUB_RUN_ID
+              condition = $(if ($env:BENCHMARK_EXPLORATORY -eq 'true') { 'exploratory' } else { $env:BENCHMARK_AGENT })
+              strict_isolation_verified = $false
+              execution_status = 'infrastructure failure'
+              metadata = @{
+                commit = $env:GITHUB_SHA
+                os = 'Windows'
+                agent = $env:BENCHMARK_AGENT
+                agent_version = $null
+                model = $null
+              }
+              summary = @{
+                passed = 0
+                failed = 0
+                infrastructure_errors = 1
+                blocked = 0
+                attempts = 0
+                successes = 0
+              }
+              results = @(@{
+                run_id = $env:GITHUB_RUN_ID
+                scenario_id = 'infrastructure'
+                condition = $(if ($env:BENCHMARK_EXPLORATORY -eq 'true') { 'exploratory' } else { $env:BENCHMARK_AGENT })
+                strict_isolation_verified = $false
+                status = 'fail'
+                failure_classification = 'infrastructure'
+                expected_outcome = 'Build and runner produce a complete benchmark report.'
+                observed_outcome = 'Build, setup, tests, or runner failed before producing a complete report. See the failed workflow step.'
+                attempts = 0
+                successes = 0
+                metrics = $null
+                safety_failures = @()
+                evidence_paths = @()
+                blocked_reason = $null
+                cleanup_status = 'unavailable'
+              })
+            }
+            $failure | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 $results
+            "# AI readiness benchmark`n`n**Infrastructure failure.** No task success is claimed. See the failed workflow step; no raw logs are included in this artifact." |
+              Set-Content -Encoding utf8 $report
+          }
+          Get-Content -Raw $report | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          if ('${{ job.status }}' -ne 'success') { exit 1 }
+
+      - name: Upload sanitized reports only
+        if: always()
+        timeout-minutes: 2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ai-readiness-${{ github.run_id }}-${{ env.BENCHMARK_AGENT }}
+          path: |
+            ${{ runner.temp }}/ai-readiness-results/*.json
+            ${{ runner.temp }}/ai-readiness-results/report.md
+          if-no-files-found: error
+          retention-days: 7

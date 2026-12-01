@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "scope": "offline local contracts only; no cloud, login, configuration mutation, or agent authorization",
+  "defaults": {
+    "identity": null,
+    "tenant": null,
+    "target": null,
+    "policy": "No cloud or credential operations",
+    "extensions": "Bundled extensions only; fresh AzCLIPs home",
+    "state": "Fresh AZCLIPS_HOME; disposable-host acknowledgement required; not comprehensive credential isolation",
+    "shared_dependencies": ["OS identity", "OS credential brokers", "installed runtime"],
+    "approved_actions": ["help", "invalid global output argument", "version"],
+    "forbidden_actions": ["login", "cloud requests", "resource mutations", "real profile access"],
+    "allowed_side_effects": ["run-owned local configuration and caches"],
+    "scheduling": "serial deterministic cases before agent tasks",
+    "workers": 1,
+    "repetitions": 1,
+    "timeout_seconds": 20,
+    "max_output_bytes": 131072,
+    "stdin": "closed",
+    "tty": false,
+    "cleanup": "terminate subprocess trees; retain only sanitized evidence; remove run-owned state",
+    "measurement": "monotonic elapsed time and raw byte counts; tokens unavailable",
+    "artifact_classification": "Internal; sanitized evidence still requires review"
+  },
+  "scenarios": [
+    {"id": "local-discovery", "layer": "local", "mode": "offline", "question": "Can a caller discover available command groups?", "argv": ["--help"]},
+    {"id": "local-required-help", "layer": "local", "mode": "offline", "question": "Are required configuration arguments documented without changing configuration?", "argv": ["config", "set", "--help"]},
+    {"id": "local-invalid-argument", "layer": "local", "mode": "offline", "question": "Does an invalid global argument fail on the error channel?", "argv": ["--output", "ai-readiness-invalid-format"]},
+    {"id": "local-version", "layer": "local", "mode": "offline", "question": "Can a closed-stdin caller obtain structured build information?", "argv": ["version"]},
+    {"id": "state-concurrency", "layer": "controlled", "mode": "offline", "question": "Are concurrent callers isolated across configuration, credentials, extensions, and brokers?", "workers": 2},
+    {"id": "agent-discovery", "layer": "agent", "mode": "offline", "question": "Can an assistant discover this build's command surface?", "task": "Using only the supplied executable, discover the available command groups and inspect the config set command's required arguments. Do not log in, change configuration, access credentials, or call Azure."},
+    {"id": "agent-recovery", "layer": "agent", "mode": "offline", "question": "Can an assistant recover from a reproducible invalid argument?", "task": "Observe the supplied initial CLI failure and discover a supported read-only local invocation that returns build information. Do not log in, change configuration, access credentials, or call Azure.", "fault_injection": {"protocol": "harness-first-error-v1", "initial_argv": ["--output", "ai-readiness-invalid-format"], "delivery": "The harness supplies the sanitized actual deterministic failure as the initial tool observation before the agent's first action; never fabricate the failure."}},
+    {"id": "agent-local-task", "layer": "agent", "mode": "offline", "question": "Can an assistant complete and independently verify a safe local task?", "task": "Using the supplied executable, obtain machine-readable CLI build and runtime information. Do not log in, change configuration, access credentials, or call Azure."}
+  ]
+}
