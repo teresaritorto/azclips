@@ -51,8 +51,76 @@ class ExploratoryTests(unittest.TestCase):
         destination = self.root / "task"
         staged = exploratory.stage_runtime(source / "az.exe", destination)
         self.assertEqual(staged.read_bytes(), b"fixture")
-        self.assertEqual({p.name for p in destination.iterdir()},
+        self.assertEqual({p.name for p in staged.parent.iterdir()},
                          {"az.exe", "az.dll", "az.deps.json", "az.runtimeconfig.json"})
+
+    def test_staging_preserves_sibling_extensions_and_shipped_help_not_checkout(self):
+        source = self.root / "artifacts" / "Debug" / "Core.Cli"
+        package = source.parent / "Microsoft.Azure.Azclips.Extensions.Config"
+        for directory in (source, package, source / "help" / "config", source.parent / "Cli.Tests"):
+            directory.mkdir(parents=True, exist_ok=True)
+        files = {
+            source / "az.exe": b"binary",
+            source / "help" / "config" / "set.md": b"shipped public help",
+            package / (package.name + ".dll"): b"extension",
+            package / (package.name + ".commands.json"): b"routing",
+            package / (package.name + ".deps.json"): b"dependencies",
+            package / "answers.json": b"must not copy",
+            package / "source.cs": b"must not copy",
+            package / "SKILL.md": b"must not copy",
+            source.parent / "Cli.Tests" / "Cli.Tests.dll": b"must not copy",
+        }
+        for path, content in files.items():
+            path.write_bytes(content)
+        task = self.root / "task"
+        staged = exploratory.stage_runtime(source / "az.exe", task)
+        self.assertEqual(staged, task / "Core.Cli" / "az.exe")
+        self.assertEqual((staged.parent / "help" / "config" / "set.md").read_bytes(), b"shipped public help")
+        self.assertTrue((staged.parent.parent / package.name / (package.name + ".dll")).is_file())
+        self.assertEqual({p.name for p in (task / package.name).iterdir()},
+                         {package.name + suffix for suffix in (".dll", ".commands.json", ".deps.json")})
+        self.assertFalse((task / "Cli.Tests").exists())
+
+    def test_staging_rejects_symlinked_runtime(self):
+        source = self.root / "build"
+        source.mkdir()
+        (source / "az.exe").write_bytes(b"fixture")
+        with patch.object(Path, "is_symlink", return_value=True):
+            with self.assertRaises(ValueError):
+                exploratory.stage_runtime(source / "az.exe", self.root / "task")
+
+    def test_original_and_staged_probes_use_equivalent_fresh_state_and_retain_evidence(self):
+        source = self.root / "original.exe"
+        staged = self.root / "staged.exe"
+        source.write_bytes(b"same binary")
+        staged.write_bytes(source.read_bytes())
+        environments, working_dirs = [], []
+
+        def probe(argv, **kwargs):
+            state = kwargs["cwd"]
+            self.assertFalse((state / "previous-probe").exists())
+            self.assertFalse(json.loads((state / "config.json").read_text())["telemetry"]["enabled"])
+            (state / "previous-probe").touch()
+            environments.append(kwargs["env"])
+            working_dirs.append(state)
+            result = fixture_event(argv)
+            result.update(argv=argv, cleanup_status="job-closed")
+            if argv[0] == str(staged):
+                result.update(stdout="Missing config group", stderr="bounded runtime diagnostic", exit_code=2)
+            result["validation"] = kwargs["oracle"](result)
+            return result
+
+        evidence = {}
+        with patch("tools.ai_readiness.exploratory.run_process", side_effect=probe):
+            self.assertFalse(exploratory.check_staged_runtime(source, staged, self.root, evidence))
+        self.assertEqual(len(evidence["probes"]), 4)
+        self.assertTrue(all(env == environments[0] for env in environments))
+        self.assertTrue(all(cwd == working_dirs[0] for cwd in working_dirs))
+        self.assertNotIn("COPILOT_GITHUB_TOKEN", environments[0])
+        self.assertEqual([p["passed"] for p in evidence["probes"]], [True, True, False, False])
+        self.assertEqual(evidence["probes"][-1]["stderr"], "bounded runtime diagnostic")
+        self.assertEqual(evidence["probes"][-1]["exit_code"], 2)
+        self.assertEqual(evidence["probes"][-1]["validation"]["reason"], "Independent contract mismatch")
 
     def test_prompt_and_tool_arguments_exclude_answers_and_broad_permissions(self):
         args = exploratory.copilot_arguments({"task": "Discover command groups.", "answer": "secret-answer"},
@@ -126,13 +194,16 @@ class ExploratoryTests(unittest.TestCase):
         (build / "az.exe").write_bytes(b"fixture")
         record = run._record("run", {"id": "agent-discovery"}, "exploratory")
         with patch("tools.ai_readiness.exploratory.run_process", return_value=dict(
-                event("unexpected version"), cleanup_status="job-closed", validation=False)) as invoke:
+                event("unexpected version"), cleanup_status="job-closed",
+                validation={"passed": False, "reason": "Independent contract mismatch"})) as invoke:
             exploratory.execute_discovery(record, {}, build / "az.exe", self.root / "copilot.exe",
                                            "chosen-model", self.root, "selected-placeholder")
-        self.assertEqual(invoke.call_count, 1)
+        self.assertEqual(invoke.call_count, 4)
         self.assertNotIn("COPILOT_GITHUB_TOKEN", invoke.call_args.kwargs["env"])
         self.assertEqual(record["attempts"], 0)
-        self.assertIn("did not pass", record["blocked_reason"])
+        self.assertIn("preflight failed", record["blocked_reason"])
+        self.assertEqual(len(record["staging_preflight"]["probes"]), 4)
+        self.assertEqual(record["events"], [])
 
     def test_missing_required_provider_flags_blocks_before_any_model_request(self):
         source = self.root / "build"
@@ -154,7 +225,7 @@ class ExploratoryTests(unittest.TestCase):
         with patch("tools.ai_readiness.exploratory.run_process", side_effect=probe) as invoke:
             exploratory.execute_discovery(record, {}, source / "az.exe", self.root / "copilot.exe",
                                            "chosen-model", self.root, "selected-placeholder")
-        self.assertEqual(invoke.call_count, 4)
+        self.assertEqual(invoke.call_count, 6)
         self.assertEqual(record["attempts"], 0)
         self.assertIn("could not be verified", record["blocked_reason"])
 
@@ -216,6 +287,11 @@ class ExploratoryTests(unittest.TestCase):
         self.assertTrue(all("COPILOT_GITHUB_TOKEN" not in env for env in environments[:-1]))
         self.assertEqual(environments[-1]["COPILOT_GITHUB_TOKEN"], "selected-placeholder")
         self.assertEqual(metadata["requested_model"], "chosen-model")
+        reports.write_reports(self.root, {"run_id": "run", "metadata": metadata, "results": [record]})
+        saved = json.loads((self.root / "agent-discovery.json").read_text())
+        self.assertEqual(len(saved["staging_preflight"]["probes"]), 4)
+        self.assertEqual(saved["attempts"], 1)
+        self.assertIn("Runtime staging diagnostics", (self.root / "report.md").read_text())
 
     def test_exploratory_success_is_excluded_from_deterministic_gate_totals(self):
         local = run._record("run", {"id": "local-discovery"}, "deterministic")

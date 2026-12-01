@@ -4,9 +4,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import tempfile
 import unittest
 
-from tools.ai_readiness import run
+from tools.ai_readiness import exploratory, reports, run
 
 
 @unittest.skipUnless(
@@ -67,6 +69,36 @@ class WindowsBinaryIntegrationTests(unittest.TestCase):
         self.assertEqual(report["summary"]["blocked"], 1)
         self.assertEqual(report["summary"]["not_applicable"], 3)
         self.assertTrue((output / "report.md").is_file())
+
+        # Additional staging evidence must not replace or inflate the four baseline cases.
+        staging = report["metadata"]["staging_preflight"] = {}
+        negative = report["metadata"]["staging_negative_control"] = {}
+        try:
+            with tempfile.TemporaryDirectory(prefix="azclips-staging-") as directory:
+                root = Path(directory)
+                staged = exploratory.stage_runtime(executable, root / "task")
+                passed = exploratory.check_staged_runtime(executable, staged, root, staging)
+                # Reproduce the old CLI-directory-only omission, retaining even the shipped help.
+                cli_only = root / "cli-only" / staged.parent.name
+                shutil.copytree(staged.parent, cli_only)
+                negative_passed = exploratory.check_staged_runtime(
+                    executable, cli_only / executable.name, root, negative)
+                negative["expected_status"] = "fail: sibling extension directories deliberately omitted"
+            staging["state_cleanup"] = "run-owned temporary state removed"
+            negative["state_cleanup"] = "run-owned temporary state removed"
+        finally:
+            reports.write_reports(output, report)
+        self.assertTrue(passed, f"Original/staged probes failed; inspect {output / 'results.json'}")
+        self.assertEqual(staging["original_sha256"], expected_hash)
+        self.assertEqual(staging["staged_sha256"], expected_hash)
+        self.assertEqual(len(staging["probes"]), 4)
+        for probe in staging["probes"]:
+            self.assertTrue(probe["validation"]["passed"])
+            self.assertTrue(probe["passed"])
+            self.assertEqual(probe["cleanup_status"], "job-closed")
+            self.assertLessEqual(probe["retained_bytes"], 131072)
+        self.assertTrue(all(p["passed"] for p in negative["probes"] if p["runtime"] == "original"))
+        self.assertFalse(negative_passed, "Missing sibling extensions must fail discovery outside the checkout")
 
 
 if __name__ == "__main__":

@@ -134,4 +134,25 @@ def write_reports(output, report):
             "Claude/Gemini execution and Copilot recovery/local-task adapters remain **blocked**. "
             "Tokens and observed model identity are unavailable; the configured model is recorded, not independently attested.",
         ]
+    preflights = [("Windows acceptance", report["metadata"]["staging_preflight"])] if (
+        report["metadata"].get("staging_preflight")) else []
+    preflights += [(r["scenario_id"], r["staging_preflight"]) for r in results if r.get("staging_preflight")]
+    if report["metadata"].get("staging_negative_control"):
+        preflights.append(("CLI-only negative control (expected failure)",
+                           report["metadata"]["staging_negative_control"]))
+    if preflights:
+        lines += [
+            "", "## Runtime staging diagnostics", "",
+            "Credential-free original/staged probes use the same cwd/environment and freshly reset state. "
+            "These are infrastructure probes, not agent attempts or additional deterministic successes. "
+            "Sanitized argv, bounded stdout/stderr, exit, validation, duration, and cleanup are retained "
+            "in results.json (staging_preflight.probes).", "",
+            "| Check | Runtime | Contract | Passed | Exit | Validation | Cleanup |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for name, preflight in preflights:
+            for probe in preflight.get("probes", []):
+                lines.append("| " + " | ".join(markdown(value) for value in (
+                    name, probe["runtime"], probe["scenario_id"], probe["passed"], probe["exit_code"],
+                    probe["validation"]["reason"], probe["cleanup_status"])) + " |")
     (output / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")

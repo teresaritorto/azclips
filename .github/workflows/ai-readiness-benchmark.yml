@@ -91,7 +91,7 @@ jobs:
             throw 'The supported build did not produce the expected az.exe.'
           }
 
-      - name: Validate actual Windows binary (agent=none)
+      - name: Validate actual Windows binary and staged discovery (agent=none)
         if: github.event_name == 'pull_request' || env.BENCHMARK_AGENT == 'none'
         timeout-minutes: 5
         env:

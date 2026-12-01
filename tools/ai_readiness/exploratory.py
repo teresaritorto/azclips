@@ -51,18 +51,58 @@ def agent_environment(home, credential=None):
 def stage_runtime(source, destination):
     """Stage only build/runtime artifacts, not checkout files or debug symbols."""
     allowed = {".exe", ".dll", ".so", ".dylib", ".dat", ".pri"}
-    for path in source.parent.rglob("*"):
-        if path.is_symlink():
-            raise ValueError("Symlinks are not allowed in staged build output")
-        if path.is_file() and (path.suffix.lower() in allowed or path.name.endswith(
-                (".deps.json", ".runtimeconfig.json", ".commands.json"))):
-            target = destination / path.relative_to(source.parent)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, target)
-    staged = destination / source.name
+    # Debug builds resolve bundled extensions in sibling package directories.
+    roots = [source.parent, *sorted(source.parent.parent.glob("Microsoft.Azure.Azclips.Extensions.*"))]
+    for build_root in roots:
+        if build_root.is_symlink() or not build_root.is_dir():
+            raise ValueError("Expected a non-symlink build directory")
+        for path in build_root.rglob("*"):
+            if path.is_symlink():
+                raise ValueError("Symlinks are not allowed in staged build output")
+            relative = path.relative_to(build_root)
+            shipped_help = relative.parts[0] == "help" and path.suffix.lower() == ".md"
+            if path.is_file() and (path.suffix.lower() in allowed or shipped_help or path.name.endswith(
+                    (".deps.json", ".runtimeconfig.json", ".commands.json"))):
+                target = destination / build_root.name / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, target)
+    staged = destination / source.parent.name / source.name
     if not staged.is_file() or hashlib.sha256(staged.read_bytes()).digest() != hashlib.sha256(source.read_bytes()).digest():
         raise ValueError("Staged executable does not match the tested build")
     return staged
+
+
+def seed_state(state):
+    state.mkdir()
+    (state / "config.json").write_text(json.dumps({
+        "telemetry": {"enabled": False}, "agent": {"recovery": {"trigger": "off"}}}), encoding="utf-8")
+
+
+def check_staged_runtime(source, staged, root, evidence):
+    """Compare both executables with identical cwd/env and freshly reset disposable state."""
+    evidence.update(status="running", state_condition="same cwd/environment; fresh state for each probe",
+                    original_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+                    staged_sha256=hashlib.sha256(staged.read_bytes()).hexdigest(), probes=[])
+    state = root / "probe-state"
+    for runtime, executable in (("original", source), ("staged", staged)):
+        for scenario, argv in (("local-discovery", ["--help"]),
+                               ("local-required-help", ["config", "set", "--help"])):
+            if state.exists():
+                shutil.rmtree(state)
+            seed_state(state)
+
+            def validate(raw):
+                passed, reason = evaluate(scenario, raw)
+                return {"passed": passed, "reason": reason}
+
+            probe = run_process([str(executable), *argv], cwd=state, env=child_environment(state),
+                                oracle=validate, redact_paths=(root, source.parent))
+            probe.update(runtime=runtime, scenario_id=scenario,
+                         passed=safe_completion(probe) and probe["validation"]["passed"])
+            evidence["probes"].append(probe)
+    passed = all(probe["passed"] for probe in evidence["probes"])
+    evidence["status"] = "pass" if passed else "fail"
+    return passed
 
 
 def copilot_arguments(task, executable, config, model):
@@ -104,15 +144,11 @@ def execute_discovery(record, metadata, source, copilot, model, root, credential
     for directory in (home, home / "tmp", home / "local", home / "roaming"):
         directory.mkdir(exist_ok=True)
     state = root / "cli-state"
-    state.mkdir()
-    (state / "config.json").write_text(json.dumps({
-        "telemetry": {"enabled": False}, "agent": {"recovery": {"trigger": "off"}}}), encoding="utf-8")
-    for scenario, argv in (("local-discovery", ["--help"]), ("local-required-help", ["config", "set", "--help"])):
-        probe = run_process([str(executable), *argv], cwd=state, env=child_environment(state),
-                            oracle=lambda raw: evaluate(scenario, raw)[0], redact_paths=(root,))
-        if not safe_completion(probe) or not probe.get("validation"):
-            record["blocked_reason"] = "Staged runtime did not pass the local discovery contracts"
-            return
+    seed_state(state)
+    record["staging_preflight"] = {}
+    if not check_staged_runtime(source, executable, root, record["staging_preflight"]):
+        record["blocked_reason"] = "Original/staged runtime discovery preflight failed; see staging_preflight.probes"
+        return
     metadata["staged_executable_sha256"] = hashlib.sha256(executable.read_bytes()).hexdigest()
     env = agent_environment(home)
     checks = [
