@@ -1,6 +1,26 @@
 name: AI readiness benchmark
 
 on:
+  pull_request:
+    branches:
+      - teresaritorto-ai-benchmark-skill
+    paths:
+      - '.github/workflows/ai-readiness-benchmark.yml'
+      - '.github/skills/azclips-ai-benchmark/**'
+      - 'tools/ai_readiness/**'
+      - 'tools/ExtensionSidecar/**'
+      - 'tools/Help/**'
+      - 'src/**'
+      - 'Agent/**'
+      - 'TUI/**'
+      - 'tests/**'
+      - 'build/**'
+      - 'azclips.slnx'
+      - 'global.json'
+      - 'NuGet.config'
+      - 'Shared.props'
+      - 'Directory.*.props'
+      - 'Directory.*.targets'
   workflow_dispatch:
     inputs:
       agent:
@@ -26,7 +46,7 @@ jobs:
         shell: pwsh
     env:
       PYTHONDONTWRITEBYTECODE: '1'
-      BENCHMARK_AGENT: ${{ inputs.agent }}
+      BENCHMARK_AGENT: ${{ github.event_name == 'workflow_dispatch' && inputs.agent || 'none' }}
 
     steps:
       - name: Checkout
@@ -63,7 +83,7 @@ jobs:
           }
 
       - name: Validate actual Windows binary (agent=none)
-        if: env.BENCHMARK_AGENT == 'none'
+        if: github.event_name == 'pull_request' || env.BENCHMARK_AGENT == 'none'
         timeout-minutes: 5
         env:
           AI_READINESS_RUN_WINDOWS_INTEGRATION: '1'
@@ -77,13 +97,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run offline contracts and selected adapter preflight
-        if: env.BENCHMARK_AGENT != 'none'
+        if: github.event_name == 'workflow_dispatch' && env.BENCHMARK_AGENT != 'none'
         timeout-minutes: 5
         env:
-          # Only the selected provider's credential reaches this step; none is written to disk.
-          COPILOT_GITHUB_TOKEN: ${{ inputs.agent == 'copilot' && secrets.AI_BENCHMARK_COPILOT_TOKEN || '' }}
-          ANTHROPIC_API_KEY: ${{ inputs.agent == 'claude' && secrets.AI_BENCHMARK_ANTHROPIC_API_KEY || '' }}
-          GEMINI_API_KEY: ${{ inputs.agent == 'gemini' && secrets.AI_BENCHMARK_GEMINI_API_KEY || '' }}
+          # Manual-only step and credentials; PR validation never receives provider secrets.
+          COPILOT_GITHUB_TOKEN: ${{ github.event_name == 'workflow_dispatch' && inputs.agent == 'copilot' && secrets.AI_BENCHMARK_COPILOT_TOKEN || '' }}
+          ANTHROPIC_API_KEY: ${{ github.event_name == 'workflow_dispatch' && inputs.agent == 'claude' && secrets.AI_BENCHMARK_ANTHROPIC_API_KEY || '' }}
+          GEMINI_API_KEY: ${{ github.event_name == 'workflow_dispatch' && inputs.agent == 'gemini' && secrets.AI_BENCHMARK_GEMINI_API_KEY || '' }}
         run: |
           py -3.12 -B "$env:GITHUB_WORKSPACE/tools/ai_readiness/run.py" `
             --executable "$env:GITHUB_WORKSPACE/artifacts/Debug/Core.Cli/az.exe" `
@@ -150,7 +170,7 @@ jobs:
         timeout-minutes: 2
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ai-readiness-${{ github.run_id }}-${{ inputs.agent }}
+          name: ai-readiness-${{ github.run_id }}-${{ env.BENCHMARK_AGENT }}
           path: |
             ${{ runner.temp }}/ai-readiness-results/*.json
             ${{ runner.temp }}/ai-readiness-results/report.md
